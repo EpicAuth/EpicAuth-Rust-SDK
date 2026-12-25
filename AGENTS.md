@@ -15,6 +15,8 @@ Before generating final working integration code, you **MUST ask the user** for 
 3. **`version`** — Application Version (e.g., `"1.0.0"`)
 4. **`secret`** — *Only* if the user's chosen API version or custom backend flow requires one (the default EpicAuth API v1.3 used by this Rust SDK does **not** require or accept a `secret` field on `EpicAuthBuilder`).
 
+If the user has not provided real credentials yet, you may show a structural skeleton using `std::env::var(...)` accompanied by an explicit note asking them to supply their real values from **https://epicauth.cc/app**, but never present it as ready-to-run without asking first.
+
 Direct the user to obtain these values from the EpicAuth Dashboard:
 
 > **https://epicauth.cc/app**
@@ -24,7 +26,9 @@ Direct the user to obtain these values from the EpicAuth Dashboard:
 
 ### Credential Storage Best Practice
 
-- **Prefer environment variables or a `.env` file** (e.g., `EPICAUTH_APP_NAME`, `EPICAUTH_OWNER_ID`, `EPICAUTH_APP_VERSION`) loaded via `std::env::var(...)` (or `dotenvy`) rather than committing credentials directly to source control.
+- **Prefer environment variables or a `.env` file** loaded via `std::env::var(...)` (or `dotenvy`) rather than committing credentials directly to source control:
+  - App config: `EPICAUTH_APP_NAME`, `EPICAUTH_OWNER_ID`, `EPICAUTH_APP_VERSION`
+  - Auth inputs: `EPICAUTH_LICENSE` (for license flows), or `EPICAUTH_USERNAME` / `EPICAUTH_PASSWORD` (for login flows)
 - Ensure `.env` is listed in `.gitignore`.
 
 ---
@@ -35,6 +39,7 @@ Direct the user to obtain these values from the EpicAuth Dashboard:
 
 - **Build once, `init()` once**: Create `EpicAuth` once at startup via `EpicAuth::builder()...build()?`, call `app.init().await?` once, and reuse that **same** instance for every subsequent call (`license`, `login`, `register`, `var`, `getvar`, `setvar`, `file`, `check`, `logout`, etc.).
 - **Never recreate `EpicAuth` per request or per function**: Constructing a new `EpicAuth` starts an uninitialized instance with no `session_id`. Re-running `init()` creates duplicate server sessions and risks rate-limiting or session invalidation.
+- **Multi-app exception**: The single-instance rule means **one `EpicAuth` instance per EpicAuth application**. Only construct separate `EpicAuth` instances if the same process intentionally connects to *different* EpicAuth applications.
 - **Never pass `session_id` manually**: `session_id` is private and automatically attached to every session-bound request.
 - **Do not use `mut` or `Arc<Mutex<EpicAuth>>`**:
   - All methods on `EpicAuth` take `&self` (`let app = ...;`, no `mut` needed).
@@ -51,8 +56,8 @@ Always verify your generated Rust code against these exact names and signatures:
 | Builder owner setter | `.ownerid("...")` | `.owner_id("...")` (does not exist) |
 | Binding mutability | `let app = EpicAuth::builder()...build()?;` | `let mut app = ...` (triggers `unused_mut` warning) |
 | Sharing across tasks | `let handle = app.clone();` | `Arc<tokio::sync::Mutex<EpicAuth>>` (unnecessary) |
-| Reading user data | `app.user_data()` (`Option<EpicAuthUserData>`) | `app.user_data` (private field) |
-| Reading app stats | `app.app_data()` (`Option<EpicAuthAppData>`) | `app.app_data` (private field) |
+| Reading user data | `app.user_data()` (returns owned snapshot `Option<EpicAuthUserData>`, not a borrowed guard) | `app.user_data` (private field) or treating it as a lock guard / `&EpicAuthUserData` |
+| Reading app stats | `app.app_data()` (returns owned snapshot `Option<EpicAuthAppData>`, not a borrowed guard) | `app.app_data` (private field) or treating it as a lock guard / `&EpicAuthAppData` |
 | Checking init state | `app.is_initialized()` or `app.check_init()?` | `app.initialized` (private) or `app.checkinit()` (deprecated) |
 | License auth | `app.license(LicenseOptions::new(key)).await?` | Passing `&str` directly to `license()` |
 | User login + 2FA | `app.login(LoginOptions::new(u, p).with_code(code)).await?` | Mutating fields manually when `.with_code()` exists |

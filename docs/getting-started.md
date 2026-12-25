@@ -21,6 +21,8 @@ cargo add epicauth
 cargo add tokio --features macros,rt-multi-thread
 ```
 
+> **Crate features & TLS:** `epicauth` requires no extra Cargo feature flags and uses `reqwest` with pure-Rust `rustls-tls` by default (no system OpenSSL installation needed). Only an async runtime such as `tokio` is required in your application.
+
 ---
 
 ## 2. Get Your Credentials from the EpicAuth Dashboard
@@ -37,7 +39,13 @@ Sign in to **[https://epicauth.cc/app](https://epicauth.cc/app)** and select you
 > EPICAUTH_APP_NAME=YourAppName
 > EPICAUTH_OWNER_ID=YourOwnerId
 > EPICAUTH_APP_VERSION=1.0.0
+>
+> # For license authentication:
 > EPICAUTH_LICENSE=XXXX-XXXX-XXXX-XXXX
+>
+> # Or for username/password login:
+> EPICAUTH_USERNAME=your_username
+> EPICAUTH_PASSWORD=your_password
 > ```
 
 ---
@@ -61,11 +69,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 2. Establish the server session once
     app.init().await?;
 
-    // 3. Authenticate with a license key on the same instance
+    // 3. Authenticate with a license key on the same instance.
+    // `LicenseOptions::new` accepts `impl Into<String>` (both `String` and `&str`).
+    // `license()` returns `Result<(), EpicAuthError>` and updates internal user state.
     let license_key = std::env::var("EPICAUTH_LICENSE")?;
     app.license(LicenseOptions::new(license_key)).await?;
 
-    // 4. Read authenticated user metadata via getters
+    // 4. `user_data()` returns an owned snapshot (`Option<EpicAuthUserData>`) from this instance
     if let Some(user) = app.user_data() {
         println!("Welcome, {}!", user.username);
         println!("Subscription: {}", user.subscription);
@@ -96,9 +106,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     app.init().await?;
 
-    let opts = LoginOptions::new("username", "password").with_code("123456");
+    // `LoginOptions::new` accepts `impl Into<String>` (both `String` and `&str`).
+    // `login()` returns `Result<(), EpicAuthError>` and populates `user_data()` on this instance.
+    let opts = LoginOptions::new(
+        std::env::var("EPICAUTH_USERNAME")?,
+        std::env::var("EPICAUTH_PASSWORD")?,
+    )
+    .with_code("123456"); // Optional 2FA code
     app.login(opts).await?;
 
+    // Read the latest owned user snapshot stored on the same instance
     if let Some(user) = app.user_data() {
         println!("Logged in as {}", user.username);
     }
