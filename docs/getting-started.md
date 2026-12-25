@@ -10,7 +10,7 @@ Add `epicauth` and `tokio` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-epicauth = "0.1"
+epicauth = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
