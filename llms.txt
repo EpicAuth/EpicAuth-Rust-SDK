@@ -1,0 +1,58 @@
+# EpicAuth Rust SDK (`epicauth`)
+
+> Official async Rust SDK for [EpicAuth](https://epicauth.cc) — licensing, user authentication, HWID locking, remote variables, protected files, webhooks, and Ed25519-verified sessions.
+
+## Installation
+
+```toml
+[dependencies]
+epicauth = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+## Core Rules (Read Before Integrating)
+
+1. **Ask the user for real credentials**: Before generating final runnable code, ask the user for their `name`, `ownerid`, and `version` (and `secret` only if their custom/legacy API flow requires one; default API v1.3 does not use `secret`). Direct them to **https://epicauth.cc/app** to retrieve these values, and prefer loading them from environment variables / `.env`.
+2. **Single-Instance Session Lifecycle**: Build `EpicAuth` **once** with `EpicAuth::builder()`, call `app.init().await?` **once**, and perform all subsequent operations (`license`, `login`, `var`, `file`, `check`, etc.) on that same `app` instance (or `.clone()` handles to it). Internal state such as `session_id` is encapsulated — never recreate the client per request or pass `session_id` manually.
+3. **No `mut` or `Arc<Mutex<...>>` needed**: `EpicAuth` is `Clone + Send + Sync` (internally `Arc`-backed) and every method takes `&self`. Clone `app` directly into `tokio::spawn` tasks or UI callbacks to share the same session.
+
+## Minimal Builder Pattern
+
+```rust
+use epicauth::{EpicAuth, LicenseOptions};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let app = EpicAuth::builder()
+        .name(std::env::var("EPICAUTH_APP_NAME")?)
+        .ownerid(std::env::var("EPICAUTH_OWNER_ID")?)
+        .version(std::env::var("EPICAUTH_APP_VERSION")?)
+        .build()?;
+
+    app.init().await?;
+    app.license(LicenseOptions::new(std::env::var("EPICAUTH_LICENSE")?)).await?;
+
+    if let Some(user) = app.user_data() {
+        println!("Authenticated as {} ({})", user.username, user.subscription);
+    }
+
+    Ok(())
+}
+```
+
+## Documentation
+
+- [AI Integration Guide](AGENTS.md): Mandatory rules for AI coding assistants (credential prompts, single-instance lifecycle, security practices).
+- [Getting Started](docs/getting-started.md): Cargo setup, retrieving dashboard credentials from https://epicauth.cc/app, and minimal working examples.
+- [Session Lifecycle & Concurrency](docs/session-lifecycle.md): How `session_id` and internal state are encapsulated, why all calls must stay on one instance, and `Send`/`Sync`/`Clone` thread-safety notes.
+- [API Reference](docs/api-reference.md): Complete method signatures, option builders, data models, and `EpicAuthError` variants.
+- [Architecture & Security](docs/ARCHITECTURE.md): Ed25519 signature verification, anti-replay clock window, and cross-platform HWID resolution.
+- [README](README.md): Project overview and quickstart examples.
+
+## Examples
+
+- [License Auth](examples/license_auth.rs): Basic license key authentication flow.
+- [User Login](examples/login_user.rs): Username/password login with optional 2FA code.
+- [App Stats](examples/app_stats.rs): Fetching application statistics (`fetch_stats`).
+- [Variables & Files](examples/variables_and_files.rs): Reading remote variables, downloading protected files, and sending audit logs.
+- [Shared Instance](examples/shared_instance.rs): Sharing one initialized `EpicAuth` session across concurrent Tokio tasks via `.clone()`.

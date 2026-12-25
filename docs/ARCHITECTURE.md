@@ -67,20 +67,7 @@ HWID resolution dynamically identifies the client platform:
 
 ---
 
-## 4. Parity with TypeScript SDK
-
-| Feature | TypeScript SDK (`@epicauth/sdk`) | Rust SDK (`epicauth`) |
-|---|---|---|
-| Runtime | Node.js / Bun | Tokio / native asynchronous |
-| HTTP Transport | Fetch API | `reqwest` (rustls-tls) |
-| Cryptography | `@noble/ed25519` + `@noble/hashes` | `ed25519-dalek` + `sha2` |
-| Error Handling | `EpicAuthError` class | `EpicAuthError` enum (`thiserror`) |
-| Redaction | Regex string replacement | Token-based sanitizer |
-| Packaging | npm package (`@epicauth/sdk`) | crates.io package (`epicauth`) |
-
----
-
-## 5. Client Lifecycle & Concurrency Patterns
+## 4. Client Lifecycle & Concurrency Patterns
 
 ### Single-Instance Lifecycle (Singleton Pattern)
 

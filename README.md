@@ -7,7 +7,7 @@
 
 Official high-performance Rust SDK for [EpicAuth](https://epicauth.cc) — enterprise licensing, cryptographic software protection, hardware locking, and session authentication.
 
-1:1 parity with the official [EpicAuth TypeScript SDK](https://github.com/EpicAuth/EpicAuth-TS-SDK), engineered for idiomatic Rust with encapsulated session state, lock-free `&self` async methods, cheap `Clone` handles, Ed25519 response verification, and zero global mutable state.
+Engineered for idiomatic Rust with encapsulated session state, lock-free `&self` async methods, cheap `Clone` handles, Ed25519 response verification, and zero global mutable state.
 
 ---
 
@@ -43,6 +43,12 @@ cargo add tokio --features full
 
 ## Quick Start
 
+Retrieve your **App Name (`name`)**, **Owner ID (`ownerid`)**, and **Version (`version`)** from the EpicAuth Dashboard at **[https://epicauth.cc/app](https://epicauth.cc/app)**.
+
+> **Documentation & AI Guides:**
+> - [Getting Started](docs/getting-started.md) · [Session Lifecycle](docs/session-lifecycle.md) · [API Reference](docs/api-reference.md) · [Architecture](docs/ARCHITECTURE.md)
+> - AI coding assistants: see [llms.txt](llms.txt) and [AGENTS.md](AGENTS.md)
+
 ### 1. License Authentication
 
 ```rust
@@ -50,8 +56,9 @@ use epicauth::{EpicAuth, LicenseOptions};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Tip: Load credentials from environment variables in production
     let app = EpicAuth::builder()
-        .name("YourApplication")
+        .name("YourAppName")
         .ownerid("YourOwnerId")
         .version("1.0.0")
         .build()?;
@@ -59,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize application session once
     app.init().await?;
 
-    // Authenticate with a license key
+    // Authenticate with a license key on the same instance
     app.license(LicenseOptions::new("XXXX-XXXX-XXXX-XXXX")).await?;
 
     if let Some(user) = app.user_data() {
