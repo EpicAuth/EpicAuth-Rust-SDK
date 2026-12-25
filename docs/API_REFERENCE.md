@@ -38,25 +38,19 @@
 
 ### `EpicAuth`
 
-The main client struct that manages communication with the EpicAuth licensing server.
+The main client struct that manages communication and encapsulated session state with the EpicAuth licensing server.
 
-```rust
-pub struct EpicAuth {
-    pub name: String,
-    pub ownerid: String,
-    pub version: String,
-    pub hash_to_check: Option<String>,
-    pub url: String,
-    pub path: Option<String>,
-    pub exit_on_error: bool,
-    pub sessionid: Option<String>,
-    pub initialized: bool,
-    pub public_key: String,
-    pub logging_enabled: bool,
-    pub user_data: Option<EpicAuthUserData>,
-    pub app_data: Option<EpicAuthAppData>,
-}
-```
+`EpicAuth` is `Send + Sync + Clone` (backed by an internal `Arc`). All internal fields (including `session_id`, `initialized`, `user_data`, and `app_data`) are private and accessed through safe read-only getters:
+
+- `app.name() -> &str`
+- `app.ownerid() -> &str`
+- `app.version() -> &str`
+- `app.url() -> &str`
+- `app.is_initialized() -> bool`
+- `app.is_authenticated() -> bool`
+- `app.user_data() -> Option<EpicAuthUserData>`
+- `app.app_data() -> Option<EpicAuthAppData>`
+- `app.check_init() -> Result<(), EpicAuthError>`
 
 ### `EpicAuthBuilder`
 
@@ -89,15 +83,13 @@ let app = EpicAuth::new(options)?;
 > [!IMPORTANT]
 > **Single Instance Lifecycle**: `EpicAuth` is designed to be built and initialized (`init()`) **only once** per application lifecycle. Do not create new instances in separate functions or HTTP handlers.
 >
-> To share `EpicAuth` across multiple tasks, threads, or GUI screens, wrap the instance in `Arc<tokio::sync::Mutex<EpicAuth>>`:
+> `EpicAuth` is `Send + Sync + Clone` and internally shares its session state across clones via `Arc`. All methods take `&self`, so you can clone the handle directly into tasks, threads, or GUI callbacks without `Arc<Mutex<EpicAuth>>`:
 >
 > ```rust
 > use epicauth::{EpicAuth, LicenseOptions};
-> use std::sync::Arc;
-> use tokio::sync::Mutex;
 >
 > // 1. Initialize once
-> let mut app = EpicAuth::builder()
+> let app = EpicAuth::builder()
 >     .name("MyApp")
 >     .ownerid("MyOwnerId")
 >     .version("1.0.0")
@@ -106,14 +98,10 @@ let app = EpicAuth::new(options)?;
 > app.init().await?;
 > app.license(LicenseOptions::new("LICENSE-KEY")).await?;
 >
-> // 2. Wrap for thread-safe concurrent access
-> let shared_app = Arc::new(Mutex::new(app));
->
-> // 3. Clone handle for tasks or GUI event loops
-> let task_app = Arc::clone(&shared_app);
+> // 2. Clone handle for tasks or GUI event loops (shares the same session)
+> let task_app = app.clone();
 > tokio::spawn(async move {
->     let mut client = task_app.lock().await;
->     let val = client.getvar("secret").await;
+>     let val = task_app.getvar("secret").await;
 > });
 > ```
 
@@ -124,7 +112,7 @@ let app = EpicAuth::new(options)?;
 ### `init`
 
 ```rust
-pub async fn init(&mut self) -> Result<(), EpicAuthError>
+pub async fn init(&self) -> Result<(), EpicAuthError>
 ```
 
 Initializes the application session. Must be called before calling any other methods.
@@ -136,7 +124,7 @@ Initializes the application session. Must be called before calling any other met
 ### `license`
 
 ```rust
-pub async fn license(&mut self, options: LicenseOptions) -> Result<(), EpicAuthError>
+pub async fn license(&self, options: LicenseOptions) -> Result<(), EpicAuthError>
 ```
 
 Authenticates using a license key and binds the machine HWID to the key.
@@ -144,12 +132,12 @@ Authenticates using a license key and binds the machine HWID to the key.
 - `options.code`: Optional 2FA code.
 - `options.hwid`: Optional override for hardware identifier.
 
-Populates `app.user_data` upon success.
+Populates `app.user_data()` upon success.
 
 ### `login`
 
 ```rust
-pub async fn login(&mut self, options: LoginOptions) -> Result<(), EpicAuthError>
+pub async fn login(&self, options: LoginOptions) -> Result<(), EpicAuthError>
 ```
 
 Authenticates an existing user using username and password.
@@ -158,12 +146,12 @@ Authenticates an existing user using username and password.
 - `options.code`: Optional 2FA code.
 - `options.hwid`: Optional HWID override.
 
-Populates `app.user_data` upon success.
+Populates `app.user_data()` upon success.
 
 ### `register`
 
 ```rust
-pub async fn register(&mut self, options: RegisterOptions) -> Result<(), EpicAuthError>
+pub async fn register(&self, options: RegisterOptions) -> Result<(), EpicAuthError>
 ```
 
 Registers a new user account with a license key.
@@ -171,7 +159,7 @@ Registers a new user account with a license key.
 ### `upgrade`
 
 ```rust
-pub async fn upgrade(&mut self, options: UpgradeOptions) -> Result<String, EpicAuthError>
+pub async fn upgrade(&self, options: UpgradeOptions) -> Result<String, EpicAuthError>
 ```
 
 Applies a license key to an existing user to extend their subscription.
@@ -179,7 +167,7 @@ Applies a license key to an existing user to extend their subscription.
 ### `var`
 
 ```rust
-pub async fn var(&mut self, name: &str) -> Result<String, EpicAuthError>
+pub async fn var(&self, name: &str) -> Result<String, EpicAuthError>
 ```
 
 Retrieves a server-side global variable defined in the EpicAuth dashboard.
@@ -187,8 +175,8 @@ Retrieves a server-side global variable defined in the EpicAuth dashboard.
 ### `getvar` / `setvar`
 
 ```rust
-pub async fn getvar(&mut self, name: &str) -> Result<String, EpicAuthError>
-pub async fn setvar(&mut self, name: &str, value: &str) -> Result<(), EpicAuthError>
+pub async fn getvar(&self, name: &str) -> Result<String, EpicAuthError>
+pub async fn setvar(&self, name: &str, value: &str) -> Result<(), EpicAuthError>
 ```
 
 Reads or updates user-specific persistent variables stored in EpicAuth.
@@ -196,7 +184,7 @@ Reads or updates user-specific persistent variables stored in EpicAuth.
 ### `ban`
 
 ```rust
-pub async fn ban(&mut self) -> Result<(), EpicAuthError>
+pub async fn ban(&self) -> Result<(), EpicAuthError>
 ```
 
 Bans the currently authenticated user and terminates their session.
@@ -204,7 +192,7 @@ Bans the currently authenticated user and terminates their session.
 ### `file`
 
 ```rust
-pub async fn file(&mut self, id: &str) -> Result<Vec<u8>, EpicAuthError>
+pub async fn file(&self, id: &str) -> Result<Vec<u8>, EpicAuthError>
 ```
 
 Downloads a protected binary file or asset by ID directly from EpicAuth file storage.
@@ -212,7 +200,7 @@ Downloads a protected binary file or asset by ID directly from EpicAuth file sto
 ### `webhook`
 
 ```rust
-pub async fn webhook(&mut self, options: WebhookOptions) -> Result<String, EpicAuthError>
+pub async fn webhook(&self, options: WebhookOptions) -> Result<String, EpicAuthError>
 ```
 
 Triggers a server-configured webhook with parameters, custom payload, and content-type.
@@ -220,8 +208,8 @@ Triggers a server-configured webhook with parameters, custom payload, and conten
 ### `check` / `checkblacklist`
 
 ```rust
-pub async fn check(&mut self) -> Result<bool, EpicAuthError>
-pub async fn checkblacklist(&mut self) -> Result<bool, EpicAuthError>
+pub async fn check(&self) -> Result<bool, EpicAuthError>
+pub async fn checkblacklist(&self) -> Result<bool, EpicAuthError>
 ```
 
 - `check()`: Validates that the current session token remains active on the server.
@@ -230,7 +218,7 @@ pub async fn checkblacklist(&mut self) -> Result<bool, EpicAuthError>
 ### `log`
 
 ```rust
-pub async fn log(&mut self, message: &str) -> Result<(), EpicAuthError>
+pub async fn log(&self, message: &str) -> Result<(), EpicAuthError>
 ```
 
 Dispatches an audit log message to EpicAuth or configured webhook endpoint with machine user info.
@@ -238,8 +226,8 @@ Dispatches an audit log message to EpicAuth or configured webhook endpoint with 
 ### `fetch_stats` / `fetch_online`
 
 ```rust
-pub async fn fetch_stats(&mut self) -> Result<EpicAuthAppData, EpicAuthError>
-pub async fn fetch_online(&mut self) -> Result<Option<u64>, EpicAuthError>
+pub async fn fetch_stats(&self) -> Result<EpicAuthAppData, EpicAuthError>
+pub async fn fetch_online(&self) -> Result<Option<u64>, EpicAuthError>
 ```
 
 - `fetch_stats()`: Updates and returns application statistics (total users, active keys, online users, etc.).
@@ -248,8 +236,8 @@ pub async fn fetch_online(&mut self) -> Result<Option<u64>, EpicAuthError>
 ### `chat_get` / `chat_send`
 
 ```rust
-pub async fn chat_get(&mut self, channel: &str) -> Result<Vec<ChatMessage>, EpicAuthError>
-pub async fn chat_send(&mut self, channel: &str, message: &str) -> Result<bool, EpicAuthError>
+pub async fn chat_get(&self, channel: &str) -> Result<Vec<ChatMessage>, EpicAuthError>
+pub async fn chat_send(&self, channel: &str, message: &str) -> Result<bool, EpicAuthError>
 ```
 
 Reads and publishes messages to real-time chat channels.
@@ -257,7 +245,7 @@ Reads and publishes messages to real-time chat channels.
 ### `change_username`
 
 ```rust
-pub async fn change_username(&mut self, new_username: &str) -> Result<bool, EpicAuthError>
+pub async fn change_username(&self, new_username: &str) -> Result<bool, EpicAuthError>
 ```
 
 Updates the authenticated user's account name.
@@ -265,8 +253,8 @@ Updates the authenticated user's account name.
 ### `enable_2fa` / `disable_2fa`
 
 ```rust
-pub async fn enable_2fa(&mut self, code: Option<&str>) -> Result<Option<TwoFactorData>, EpicAuthError>
-pub async fn disable_2fa(&mut self, code: &str) -> Result<(), EpicAuthError>
+pub async fn enable_2fa(&self, code: Option<&str>) -> Result<Option<TwoFactorData>, EpicAuthError>
+pub async fn disable_2fa(&self, code: &str) -> Result<(), EpicAuthError>
 ```
 
 Manages two-factor authentication initialization and confirmation.
@@ -274,7 +262,7 @@ Manages two-factor authentication initialization and confirmation.
 ### `logout`
 
 ```rust
-pub async fn logout(&mut self) -> Result<(), EpicAuthError>
+pub async fn logout(&self) -> Result<(), EpicAuthError>
 ```
 
 Terminates the session on the server and clears local authentication state.

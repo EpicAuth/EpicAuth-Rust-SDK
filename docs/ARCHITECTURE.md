@@ -109,17 +109,15 @@ The `EpicAuth` client is architected to be instantiated and initialized **once p
 
 ### Concurrency and Sharing Strategies in Rust
 
-Because `EpicAuth` maintains internal session state, methods modify fields like `sessionid` and `user_data`. To share the client across asynchronous tasks or OS threads, adopt the following patterns:
+`EpicAuth` encapsulates its session state inside an `Arc<EpicAuthInner>` using a `std::sync::RwLock<SessionState>` for fast non-blocking reads/writes and a `tokio::sync::Mutex<()>` solely to serialize lifecycle transitions (`init` / `logout`). As a result, `EpicAuth` is **`Send + Sync + Clone`** and all methods take `&self`.
 
-#### 1. Thread-Safe Sharing with `Arc<tokio::sync::Mutex<EpicAuth>>`
+#### 1. Thread-Safe Sharing via `.clone()`
 The recommended pattern for multi-threaded applications, background workers, and GUI frameworks (such as Tauri, Slint, or egui):
 
 ```rust
 use epicauth::{EpicAuth, LicenseOptions};
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
-let mut app = EpicAuth::builder()
+let app = EpicAuth::builder()
     .name("MyApp")
     .ownerid("MyOwnerId")
     .version("1.0.0")
@@ -128,28 +126,23 @@ let mut app = EpicAuth::builder()
 app.init().await?;
 app.license(LicenseOptions::new("XXXX-XXXX-XXXX-XXXX")).await?;
 
-// Wrap in thread-safe reference-counting mutex
-let shared_client = Arc::new(Mutex::new(app));
-
-// Pass clones into Tokio tasks or GUI event loops
-let worker_client = Arc::clone(&shared_client);
+// Cheap Arc clone sharing the exact same session
+let worker_client = app.clone();
 tokio::spawn(async move {
-    let mut client = worker_client.lock().await;
-    let _ = client.log("Worker task started").await;
+    let _ = worker_client.log("Worker task started").await;
 });
 ```
 
-#### 2. Global State via `tokio::sync::OnceCell`
+#### 2. Global State via `std::sync::OnceLock`
 For applications where dependency injection or passing handles through UI trees is impractical:
 
 ```rust
 use epicauth::EpicAuth;
-use std::sync::Arc;
-use tokio::sync::{Mutex, OnceCell};
+use std::sync::OnceLock;
 
-pub static GLOBAL_AUTH: OnceCell<Arc<Mutex<EpicAuth>>> = OnceCell::const_new();
+pub static GLOBAL_AUTH: OnceLock<EpicAuth> = OnceLock::new();
 
-pub fn auth() -> &'static Arc<Mutex<EpicAuth>> {
+pub fn auth() -> &'static EpicAuth {
     GLOBAL_AUTH.get().expect("EpicAuth has not been initialized!")
 }
 ```

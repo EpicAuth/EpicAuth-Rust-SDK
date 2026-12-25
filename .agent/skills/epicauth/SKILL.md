@@ -19,14 +19,14 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ## 2. Core Principles & Workflow
 
-1. **Single Instance Lifecycle (Singleton / Shared State)**:
-   Create and initialize `EpicAuth` **once** at application startup. Do **not** create separate `EpicAuth` instances or re-run `init()` inside disparate functions or request handlers. Re-initializing creates duplicate server sessions and risks rate-limiting or anti-abuse triggers. Share the initialized instance across your application using references or `Arc<tokio::sync::Mutex<EpicAuth>>`.
+1. **Single Instance Lifecycle (Shared Session State)**:
+   Create and initialize `EpicAuth` **once** at application startup. Do **not** create separate `EpicAuth` instances or re-run `init()` inside disparate functions or request handlers. Re-initializing creates duplicate server sessions and risks rate-limiting or anti-abuse triggers. Share the initialized instance across your application by borrowing (`&EpicAuth`) or calling `.clone()` — clones share the exact same underlying session via an internal `Arc`.
 
 2. **Always Call `init()` First**:
    All operations (`license`, `login`, `var`, `file`, etc.) require an active server session. Calling any method before `app.init().await?` will return `EpicAuthError::NotInitialized`.
 
-3. **Mutability & State**:
-   The `EpicAuth` instance must be declared as `mut` (`let mut app = ...`) because authentication and session updates modify internal state (`sessionid`, `user_data`, `app_data`).
+3. **Encapsulated State & `&self` Methods**:
+   `EpicAuth` encapsulates `session_id`, `user_data`, and `app_data` internally and exposes read-only getters (`app.user_data()`, `app.app_data()`, `app.is_initialized()`, `app.is_authenticated()`). All methods take `&self`, so no `mut` binding or external `Arc<Mutex<EpicAuth>>` wrapper is needed.
 
 4. **Cryptographic Validation**:
    The SDK automatically validates Ed25519 signatures and checks for UTC clock drift ($\le 25\text{s}$) on responses. If users report signature failures, ensure their system time is synchronized.
@@ -42,7 +42,7 @@ use epicauth::{EpicAuth, LicenseOptions};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = EpicAuth::builder()
+    let app = EpicAuth::builder()
         .name("YourAppName")
         .ownerid("YourOwnerId")
         .version("1.0.0")
@@ -53,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let license_key = "XXXX-XXXX-XXXX-XXXX";
     app.license(LicenseOptions::new(license_key)).await?;
 
-    if let Some(user) = &app.user_data {
+    if let Some(user) = app.user_data() {
         println!("Welcome, {}! Subscription: {}", user.username, user.subscription);
     }
 
@@ -68,7 +68,7 @@ use epicauth::{EpicAuth, LoginOptions};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = EpicAuth::builder()
+    let app = EpicAuth::builder()
         .name("YourAppName")
         .ownerid("YourOwnerId")
         .version("1.0.0")
@@ -76,8 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     app.init().await?;
 
-    let mut opts = LoginOptions::new("username", "password");
-    opts.code = Some("2FA_CODE".into()); // Only if 2FA is active
+    let opts = LoginOptions::new("username", "password").with_code("2FA_CODE");
 
     app.login(opts).await?;
     println!("User authenticated successfully.");
@@ -91,7 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```rust
 use epicauth::EpicAuth;
 
-async fn load_remote_assets(app: &mut EpicAuth) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+async fn load_remote_assets(app: &EpicAuth) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     // Read server-side variable without exposing strings in local binary
     let api_endpoint = app.var("api_endpoint").await?;
     println!("Server endpoint: {api_endpoint}");
@@ -102,19 +101,17 @@ async fn load_remote_assets(app: &mut EpicAuth) -> Result<Vec<u8>, Box<dyn std::
 }
 ```
 
-### Pattern D: Sharing EpicAuth Across Tasks, Threads, or GUI (`Arc<Mutex<EpicAuth>>`)
+### Pattern D: Sharing EpicAuth Across Tasks, Threads, or GUI (`Clone`)
 
-When using EpicAuth across asynchronous Tokio tasks, GUI handlers (Tauri, Slint, egui), or background workers, wrap the initialized client in `Arc<tokio::sync::Mutex<EpicAuth>>`:
+`EpicAuth` is `Send + Sync + Clone`. Clone the initialized client directly into Tokio tasks, GUI handlers (Tauri, Slint, egui), or background workers:
 
 ```rust
 use epicauth::{EpicAuth, LicenseOptions};
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Initialize ONCE during app startup
-    let mut app = EpicAuth::builder()
+    let app = EpicAuth::builder()
         .name("YourAppName")
         .ownerid("YourOwnerId")
         .version("1.0.0")
@@ -123,41 +120,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.init().await?;
     app.license(LicenseOptions::new("XXXX-XXXX-XXXX-XXXX")).await?;
 
-    // 2. Wrap in Arc<Mutex<...>> for application-wide sharing
-    let shared_app = Arc::new(Mutex::new(app));
-
-    // 3. Clone handle for background tasks or event handlers
-    let task_app = Arc::clone(&shared_app);
+    // 2. Clone handle for background tasks or event handlers (shares the same session)
+    let task_app = app.clone();
     tokio::spawn(async move {
-        let mut client = task_app.lock().await;
-        let config = client.getvar("remote_config").await;
+        let config = task_app.getvar("remote_config").await;
         println!("Config loaded in background: {:?}", config);
     });
 
-    // 4. Access in the main routine or UI thread
-    {
-        let client = shared_app.lock().await;
-        if let Some(user) = &client.user_data {
-            println!("Active user: {}", user.username);
-        }
+    // 3. Access concurrently in the main routine or UI thread
+    if let Some(user) = app.user_data() {
+        println!("Active user: {}", user.username);
     }
 
     Ok(())
 }
 ```
 
-### Pattern E: Global Singleton Access (`OnceCell`)
+### Pattern E: Global Singleton Access (`OnceLock`)
 
 For architectures requiring access from anywhere without explicitly threading references:
 
 ```rust
 use epicauth::EpicAuth;
-use std::sync::Arc;
-use tokio::sync::{Mutex, OnceCell};
+use std::sync::OnceLock;
 
-pub static AUTH_CLIENT: OnceCell<Arc<Mutex<EpicAuth>>> = OnceCell::const_new();
+pub static AUTH_CLIENT: OnceLock<EpicAuth> = OnceLock::new();
 
-pub fn get_auth() -> &'static Arc<Mutex<EpicAuth>> {
+pub fn get_auth() -> &'static EpicAuth {
     AUTH_CLIENT.get().expect("EpicAuth not initialized")
 }
 ```

@@ -11,32 +11,84 @@ use crate::types::options::{
 use crate::types::responses::{RawApiResponse, RawUserInfo};
 use chrono::Utc;
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const DEFAULT_URL: &str = "https://epicauth.cc/api/1.3/";
 const DEFAULT_PUBLIC_KEY: &str = "95b38710f40927b16528a073b87d942e03bd4578d49963a19ebae177945f89ac";
 
-pub struct EpicAuth {
-    pub name: String,
-    pub ownerid: String,
-    pub version: String,
-    pub hash_to_check: Option<String>,
-    pub url: String,
-    pub path: Option<String>,
-    pub exit_on_error: bool,
-    pub sessionid: Option<String>,
-    pub initialized: bool,
-    pub public_key: String,
-    pub logging_enabled: bool,
-    pub user_data: Option<EpicAuthUserData>,
-    pub app_data: Option<EpicAuthAppData>,
-    http_client: reqwest::Client,
+#[derive(Default)]
+struct SessionState {
+    session_id: Option<String>,
+    initialized: bool,
+    user_data: Option<EpicAuthUserData>,
+    app_data: Option<EpicAuthAppData>,
 }
 
+struct EpicAuthInner {
+    name: String,
+    ownerid: String,
+    version: String,
+    hash_to_check: Option<String>,
+    url: String,
+    path: Option<String>,
+    exit_on_error: bool,
+    public_key: String,
+    logging_enabled: bool,
+    http_client: reqwest::Client,
+    state: RwLock<SessionState>,
+    lifecycle_lock: tokio::sync::Mutex<()>,
+}
+
+/// Stateful client for the EpicAuth API.
+///
+/// # Session Lifecycle
+///
+/// An [`EpicAuth`] instance owns its server-side session state (including the internal
+/// `session_id`, authenticated user metadata, and cached application stats). Call
+/// [`init`](Self::init) once at application startup, then invoke all subsequent operations
+/// on the same instance (or clones of it).
+///
+/// Internal session fields such as `session_id` are fully encapsulated and are never
+/// exposed or threaded manually through public methods.
+///
+/// # Thread Safety & Cloning
+///
+/// [`EpicAuth`] is cheaply [`Clone`], [`Send`], and [`Sync`]. Cloning an [`EpicAuth`]
+/// handle shares the **same underlying session** via an internal `Arc` — you do not need
+/// to wrap it in `Arc<tokio::sync::Mutex<EpicAuth>>`.
+///
+/// - All API methods take `&self`, allowing concurrent requests on the same session.
+/// - Lifecycle transitions ([`init`](Self::init) and [`logout`](Self::logout)) are
+///   serialized internally so concurrent tasks cannot race to create duplicate sessions.
+/// - Creating a *new* [`EpicAuth`] via [`EpicAuth::builder`] or [`EpicAuth::new`] starts
+///   an independent, uninitialized instance with no shared state.
+#[derive(Clone)]
+pub struct EpicAuth {
+    inner: Arc<EpicAuthInner>,
+}
+
+impl fmt::Debug for EpicAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.read_state();
+        f.debug_struct("EpicAuth")
+            .field("name", &self.inner.name)
+            .field("ownerid", &self.inner.ownerid)
+            .field("version", &self.inner.version)
+            .field("url", &self.inner.url)
+            .field("initialized", &state.initialized)
+            .field("authenticated", &state.user_data.is_some())
+            .finish()
+    }
+}
+
+/// Fluent builder for constructing an [`EpicAuth`] client.
 pub struct EpicAuthBuilder {
     options: EpicAuthOptions,
 }
 
 impl EpicAuthBuilder {
+    /// Creates a new [`EpicAuthBuilder`] with default settings.
     pub fn new() -> Self {
         Self {
             options: EpicAuthOptions {
@@ -98,6 +150,7 @@ impl EpicAuthBuilder {
         self
     }
 
+    /// Validates configuration and builds a new uninitialized [`EpicAuth`] instance.
     pub fn build(self) -> Result<EpicAuth, EpicAuthError> {
         EpicAuth::new(self.options)
     }
@@ -110,10 +163,12 @@ impl Default for EpicAuthBuilder {
 }
 
 impl EpicAuth {
+    /// Returns a new [`EpicAuthBuilder`].
     pub fn builder() -> EpicAuthBuilder {
         EpicAuthBuilder::new()
     }
 
+    /// Constructs a new uninitialized [`EpicAuth`] instance from [`EpicAuthOptions`].
     pub fn new(options: EpicAuthOptions) -> Result<Self, EpicAuthError> {
         if options.name.trim().is_empty() {
             return Err(EpicAuthError::ConfigError("Name is required".to_string()));
@@ -141,43 +196,102 @@ impl EpicAuth {
             .build()?;
 
         Ok(Self {
-            name: options.name,
-            ownerid: options.ownerid,
-            version: options.version,
-            hash_to_check: options.hash_to_check,
-            url,
-            path: options.path,
-            exit_on_error,
-            sessionid: None,
-            initialized: false,
-            public_key,
-            logging_enabled,
-            user_data: None,
-            app_data: None,
-            http_client,
+            inner: Arc::new(EpicAuthInner {
+                name: options.name,
+                ownerid: options.ownerid,
+                version: options.version,
+                hash_to_check: options.hash_to_check,
+                url,
+                path: options.path,
+                exit_on_error,
+                public_key,
+                logging_enabled,
+                http_client,
+                state: RwLock::new(SessionState::default()),
+                lifecycle_lock: tokio::sync::Mutex::new(()),
+            }),
         })
     }
 
-    pub fn checkinit(&self) -> Result<(), EpicAuthError> {
-        if !self.initialized || self.sessionid.is_none() {
+    /// Returns the configured application name.
+    pub fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    /// Returns the configured owner ID.
+    pub fn ownerid(&self) -> &str {
+        &self.inner.ownerid
+    }
+
+    /// Returns the configured application version.
+    pub fn version(&self) -> &str {
+        &self.inner.version
+    }
+
+    /// Returns the configured API base URL.
+    pub fn url(&self) -> &str {
+        &self.inner.url
+    }
+
+    /// Returns `true` if [`init`](Self::init) has completed and an active session is held.
+    pub fn is_initialized(&self) -> bool {
+        let state = self.read_state();
+        state.initialized && state.session_id.is_some()
+    }
+
+    /// Returns `true` if a user is currently authenticated on this instance.
+    pub fn is_authenticated(&self) -> bool {
+        self.read_state().user_data.is_some()
+    }
+
+    /// Returns a snapshot of the authenticated user's data, if any.
+    pub fn user_data(&self) -> Option<EpicAuthUserData> {
+        self.read_state().user_data.clone()
+    }
+
+    /// Returns a snapshot of the cached application statistics, if available.
+    pub fn app_data(&self) -> Option<EpicAuthAppData> {
+        self.read_state().app_data.clone()
+    }
+
+    /// Verifies that this instance has an active initialized session.
+    pub fn check_init(&self) -> Result<(), EpicAuthError> {
+        if !self.is_initialized() {
             return self.fail(EpicAuthError::NotInitialized);
         }
         Ok(())
     }
 
+    /// Deprecated alias for [`check_init`](Self::check_init).
+    #[deprecated(
+        since = "0.2.0",
+        note = "use `check_init()` or `is_initialized()` instead"
+    )]
+    pub fn checkinit(&self) -> Result<(), EpicAuthError> {
+        self.check_init()
+    }
+
+    /// Returns the hardware identifier (HWID) for the current machine.
     pub fn get_hwid(&self) -> String {
         get_hwid()
     }
 
-    pub async fn init(&mut self) -> Result<(), EpicAuthError> {
-        if self.initialized && self.sessionid.is_some() {
+    /// Initializes the EpicAuth session for this instance.
+    ///
+    /// Must be called **once** before invoking any session-bound methods. Subsequent calls
+    /// on an already-initialized instance (or any clone of it) return
+    /// [`EpicAuthError::AlreadyInitialized`].
+    pub async fn init(&self) -> Result<(), EpicAuthError> {
+        let _guard = self.inner.lifecycle_lock.lock().await;
+
+        if self.is_initialized() {
             return self.fail(EpicAuthError::AlreadyInitialized);
         }
 
         let mut token = String::new();
         let mut thash = String::new();
 
-        if let Some(ref path) = self.path {
+        if let Some(ref path) = self.inner.path {
             match std::fs::read_to_string(path) {
                 Ok(content) => {
                     token = content.trim().to_string();
@@ -191,16 +305,16 @@ impl EpicAuth {
 
         let mut params = HashMap::new();
         params.insert("type", "init");
-        params.insert("ownerid", &self.ownerid);
-        params.insert("version", &self.version);
-        params.insert("name", &self.name);
+        params.insert("ownerid", self.inner.ownerid.as_str());
+        params.insert("version", self.inner.version.as_str());
+        params.insert("name", self.inner.name.as_str());
 
-        if let Some(ref hash) = self.hash_to_check {
-            params.insert("hash", hash);
+        if let Some(ref hash) = self.inner.hash_to_check {
+            params.insert("hash", hash.as_str());
         }
-        if self.path.is_some() {
-            params.insert("token", &token);
-            params.insert("thash", &thash);
+        if self.inner.path.is_some() {
+            params.insert("token", token.as_str());
+            params.insert("thash", thash.as_str());
         }
 
         let response = self.request("init", params).await?;
@@ -223,13 +337,21 @@ impl EpicAuth {
             ));
         }
 
-        if let Some(ref sid) = response.sessionid {
-            self.sessionid = Some(sid.clone());
-            self.initialized = true;
-        }
+        let sid = match response.sessionid.filter(|s| !s.trim().is_empty()) {
+            Some(sid) => sid,
+            None => {
+                return self.fail(EpicAuthError::ApiError(
+                    "Server response missing sessionid".into(),
+                ));
+            }
+        };
+
+        let mut state = self.write_state();
+        state.session_id = Some(sid);
+        state.initialized = true;
 
         if let Some(appinfo) = response.appinfo {
-            self.app_data = Some(EpicAuthAppData {
+            state.app_data = Some(EpicAuthAppData {
                 num_users: appinfo.num_users,
                 num_keys: appinfo.num_keys,
                 app_ver: appinfo.version,
@@ -241,26 +363,19 @@ impl EpicAuth {
         Ok(())
     }
 
-    pub async fn login(&mut self, options: LoginOptions) -> Result<(), EpicAuthError> {
-        self.checkinit()?;
-
+    /// Authenticates an existing user with username and password on the active session.
+    pub async fn login(&self, options: LoginOptions) -> Result<(), EpicAuthError> {
         let hwid = options.hwid.unwrap_or_else(|| self.get_hwid());
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-
-        let mut params = HashMap::new();
-        params.insert("type", "login");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("username", &options.username);
-        params.insert("pass", &options.password);
-        params.insert("hwid", &hwid);
-
+        let mut extra = vec![
+            ("username", options.username.as_str()),
+            ("pass", options.password.as_str()),
+            ("hwid", hwid.as_str()),
+        ];
         if let Some(ref code) = options.code {
-            params.insert("code", code);
+            extra.push(("code", code.as_str()));
         }
 
-        let response = self.request("login", params).await?;
+        let response = self.session_request("login", &extra).await?;
         if response.success {
             if let Some(info) = response.info {
                 self.load_user_data(info)?;
@@ -275,25 +390,18 @@ impl EpicAuth {
         }
     }
 
-    pub async fn license(&mut self, options: LicenseOptions) -> Result<(), EpicAuthError> {
-        self.checkinit()?;
-
+    /// Authenticates using a license key on the active session.
+    pub async fn license(&self, options: LicenseOptions) -> Result<(), EpicAuthError> {
         let hwid = options.hwid.unwrap_or_else(|| self.get_hwid());
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-
-        let mut params = HashMap::new();
-        params.insert("type", "license");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("key", &options.license);
-        params.insert("hwid", &hwid);
-
+        let mut extra = vec![
+            ("key", options.license.as_str()),
+            ("hwid", hwid.as_str()),
+        ];
         if let Some(ref code) = options.code {
-            params.insert("code", code);
+            extra.push(("code", code.as_str()));
         }
 
-        let response = self.request("license", params).await?;
+        let response = self.session_request("license", &extra).await?;
         if response.success {
             if let Some(info) = response.info {
                 self.load_user_data(info)?;
@@ -310,23 +418,17 @@ impl EpicAuth {
         }
     }
 
-    pub async fn register(&mut self, options: RegisterOptions) -> Result<(), EpicAuthError> {
-        self.checkinit()?;
-
+    /// Registers a new user account with a license key on the active session.
+    pub async fn register(&self, options: RegisterOptions) -> Result<(), EpicAuthError> {
         let hwid = options.hwid.unwrap_or_else(|| self.get_hwid());
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
+        let extra = [
+            ("username", options.username.as_str()),
+            ("pass", options.password.as_str()),
+            ("key", options.license.as_str()),
+            ("hwid", hwid.as_str()),
+        ];
 
-        let mut params = HashMap::new();
-        params.insert("type", "register");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("username", &options.username);
-        params.insert("pass", &options.password);
-        params.insert("key", &options.license);
-        params.insert("hwid", &hwid);
-
-        let response = self.request("register", params).await?;
+        let response = self.session_request("register", &extra).await?;
         if response.success {
             if let Some(info) = response.info {
                 self.load_user_data(info)?;
@@ -343,19 +445,14 @@ impl EpicAuth {
         }
     }
 
-    pub async fn upgrade(&mut self, options: UpgradeOptions) -> Result<String, EpicAuthError> {
-        self.checkinit()?;
+    /// Applies an unused license key to upgrade an existing user's subscription.
+    pub async fn upgrade(&self, options: UpgradeOptions) -> Result<String, EpicAuthError> {
+        let extra = [
+            ("username", options.username.as_str()),
+            ("key", options.license.as_str()),
+        ];
 
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "upgrade");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("username", &options.username);
-        params.insert("key", &options.license);
-
-        let response = self.request("upgrade", params).await?;
+        let response = self.session_request("upgrade", &extra).await?;
         if response.success {
             Ok(response
                 .message
@@ -367,18 +464,9 @@ impl EpicAuth {
         }
     }
 
-    pub async fn var(&mut self, name: &str) -> Result<String, EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "var");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("varid", name);
-
-        let response = self.request("var", params).await?;
+    /// Retrieves a global server-side variable defined in the EpicAuth dashboard.
+    pub async fn var(&self, name: &str) -> Result<String, EpicAuthError> {
+        let response = self.session_request("var", &[("varid", name)]).await?;
         if response.success {
             Ok(response.message.unwrap_or_default())
         } else {
@@ -388,18 +476,9 @@ impl EpicAuth {
         }
     }
 
-    pub async fn getvar(&mut self, name: &str) -> Result<String, EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "getvar");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("var", name);
-
-        let response = self.request("getvar", params).await?;
+    /// Retrieves a user-scoped variable for the authenticated user.
+    pub async fn getvar(&self, name: &str) -> Result<String, EpicAuthError> {
+        let response = self.session_request("getvar", &[("var", name)]).await?;
         if response.success {
             Ok(response.response.unwrap_or_default())
         } else {
@@ -409,19 +488,11 @@ impl EpicAuth {
         }
     }
 
-    pub async fn setvar(&mut self, name: &str, value: &str) -> Result<(), EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "setvar");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("varid", name);
-        params.insert("data", value);
-
-        let response = self.request("setvar", params).await?;
+    /// Creates or updates a user-scoped variable for the authenticated user.
+    pub async fn setvar(&self, name: &str, value: &str) -> Result<(), EpicAuthError> {
+        let response = self
+            .session_request("setvar", &[("varid", name), ("data", value)])
+            .await?;
         if response.success {
             Ok(())
         } else {
@@ -431,17 +502,9 @@ impl EpicAuth {
         }
     }
 
-    pub async fn ban(&mut self) -> Result<(), EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "ban");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-
-        let response = self.request("ban", params).await?;
+    /// Bans the currently authenticated user on the active session.
+    pub async fn ban(&self) -> Result<(), EpicAuthError> {
+        let response = self.session_request("ban", &[]).await?;
         if response.success {
             Ok(())
         } else {
@@ -451,18 +514,9 @@ impl EpicAuth {
         }
     }
 
-    pub async fn file(&mut self, id: &str) -> Result<Vec<u8>, EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "file");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("fileid", id);
-
-        let response = self.request("file", params).await?;
+    /// Downloads a protected binary file by ID from EpicAuth storage.
+    pub async fn file(&self, id: &str) -> Result<Vec<u8>, EpicAuthError> {
+        let response = self.session_request("file", &[("fileid", id)]).await?;
         if response.success {
             let contents = response.contents.unwrap_or_default();
             Ok(contents.into_bytes())
@@ -473,26 +527,20 @@ impl EpicAuth {
         }
     }
 
-    pub async fn webhook(&mut self, options: WebhookOptions) -> Result<String, EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "webhook");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("webid", &options.id);
-        params.insert("params", &options.param);
-
+    /// Executes a server-configured webhook on the active session.
+    pub async fn webhook(&self, options: WebhookOptions) -> Result<String, EpicAuthError> {
+        let mut extra = vec![
+            ("webid", options.id.as_str()),
+            ("params", options.param.as_str()),
+        ];
         if let Some(ref body) = options.body {
-            params.insert("body", body);
+            extra.push(("body", body.as_str()));
         }
         if let Some(ref conttype) = options.conttype {
-            params.insert("conttype", conttype);
+            extra.push(("conttype", conttype.as_str()));
         }
 
-        let response = self.request("webhook", params).await?;
+        let response = self.session_request("webhook", &extra).await?;
         if response.success {
             Ok(response.response.or(response.message).unwrap_or_default())
         } else {
@@ -502,17 +550,9 @@ impl EpicAuth {
         }
     }
 
-    pub async fn check(&mut self) -> Result<bool, EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "check");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-
-        let response = self.request("check", params).await?;
+    /// Validates that the current session is still active on the EpicAuth server.
+    pub async fn check(&self) -> Result<bool, EpicAuthError> {
+        let response = self.session_request("check", &[]).await?;
         if response.success {
             Ok(true)
         } else {
@@ -522,20 +562,15 @@ impl EpicAuth {
         }
     }
 
-    pub async fn checkblacklist(&mut self) -> Result<bool, EpicAuthError> {
-        self.checkinit()?;
-
+    /// Checks whether the current machine's HWID or IP is blacklisted.
+    ///
+    /// Returns `Ok(false)` when the client is clean, or `Err(EpicAuthError::ApiError(_))`
+    /// if the client is blacklisted.
+    pub async fn checkblacklist(&self) -> Result<bool, EpicAuthError> {
         let hwid = self.get_hwid();
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-
-        let mut params = HashMap::new();
-        params.insert("type", "checkblacklist");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("hwid", &hwid);
-
-        let response = self.request("checkblacklist", params).await?;
+        let response = self
+            .session_request("checkblacklist", &[("hwid", hwid.as_str())])
+            .await?;
 
         // In EpicAuth backend:
         // - If blacklisted: success = true, message = "Client is blacklisted"
@@ -550,37 +585,20 @@ impl EpicAuth {
         Ok(false)
     }
 
-    pub async fn log(&mut self, message: &str) -> Result<(), EpicAuthError> {
-        self.checkinit()?;
-
+    /// Sends an audit log message to EpicAuth (or configured webhook).
+    pub async fn log(&self, message: &str) -> Result<(), EpicAuthError> {
         let pcuser = std::env::var("USERNAME")
             .or_else(|_| std::env::var("USER"))
             .unwrap_or_else(|_| "unknown".to_string());
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
 
-        let mut params = HashMap::new();
-        params.insert("type", "log");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("message", message);
-        params.insert("pcuser", &pcuser);
-
-        self.request("log", params).await?;
+        self.session_request("log", &[("message", message), ("pcuser", pcuser.as_str())])
+            .await?;
         Ok(())
     }
 
-    pub async fn fetch_online(&mut self) -> Result<Option<u64>, EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "fetchOnline");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-
-        let response = self.request("fetchOnline", params).await?;
+    /// Fetches the current number of online users, if available.
+    pub async fn fetch_online(&self) -> Result<Option<u64>, EpicAuthError> {
+        let response = self.session_request("fetchOnline", &[]).await?;
         if response.success {
             if let Some(val) = response.users {
                 if let Some(num) = val.as_u64() {
@@ -601,17 +619,9 @@ impl EpicAuth {
         }
     }
 
-    pub async fn fetch_stats(&mut self) -> Result<EpicAuthAppData, EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "fetchStats");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-
-        let response = self.request("fetchStats", params).await?;
+    /// Fetches and caches application statistics (users, keys, version, panel link).
+    pub async fn fetch_stats(&self) -> Result<EpicAuthAppData, EpicAuthError> {
+        let response = self.session_request("fetchStats", &[]).await?;
         if response.success {
             if let Some(appinfo) = response.appinfo {
                 let data = EpicAuthAppData {
@@ -621,7 +631,7 @@ impl EpicAuth {
                     customer_panel: appinfo.customer_panel_link,
                     online_users: appinfo.num_online_users,
                 };
-                self.app_data = Some(data.clone());
+                self.write_state().app_data = Some(data.clone());
                 return Ok(data);
             }
         }
@@ -632,18 +642,11 @@ impl EpicAuth {
         ))
     }
 
-    pub async fn chat_get(&mut self, channel: &str) -> Result<Vec<ChatMessage>, EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "chatget");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("channel", channel);
-
-        let response = self.request("chatget", params).await?;
+    /// Retrieves chat messages from the specified channel.
+    pub async fn chat_get(&self, channel: &str) -> Result<Vec<ChatMessage>, EpicAuthError> {
+        let response = self
+            .session_request("chatget", &[("channel", channel)])
+            .await?;
         if response.success {
             Ok(response.messages.unwrap_or_default())
         } else {
@@ -653,51 +656,41 @@ impl EpicAuth {
         }
     }
 
-    pub async fn chat_send(&mut self, channel: &str, message: &str) -> Result<bool, EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "chatsend");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("channel", channel);
-        params.insert("message", message);
-
-        let response = self.request("chatsend", params).await?;
+    /// Sends a chat message to the specified channel.
+    pub async fn chat_send(&self, channel: &str, message: &str) -> Result<bool, EpicAuthError> {
+        let response = self
+            .session_request("chatsend", &[("channel", channel), ("message", message)])
+            .await?;
         Ok(response.success)
     }
 
-    pub async fn change_username(&mut self, new_username: &str) -> Result<bool, EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "changeUsername");
-        params.insert("newUsername", new_username);
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-
-        let response = self.request("changeUsername", params).await?;
+    /// Changes the authenticated user's username.
+    pub async fn change_username(&self, new_username: &str) -> Result<bool, EpicAuthError> {
+        let response = self
+            .session_request("changeUsername", &[("newUsername", new_username)])
+            .await?;
+        if response.success {
+            if let Some(ref mut user) = self.write_state().user_data {
+                user.username = new_username.to_string();
+            }
+        }
         Ok(response.success)
     }
 
-    pub async fn logout(&mut self) -> Result<(), EpicAuthError> {
-        self.checkinit()?;
+    /// Terminates the active session on the server and clears local session state.
+    ///
+    /// After `logout()` completes, all clones of this [`EpicAuth`] instance become
+    /// uninitialized until [`init`](Self::init) is called again.
+    pub async fn logout(&self) -> Result<(), EpicAuthError> {
+        let _guard = self.inner.lifecycle_lock.lock().await;
 
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "logout");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-
-        let response = self.request("logout", params).await?;
-        self.sessionid = None;
-        self.user_data = None;
-        self.initialized = false;
+        let response = self.session_request("logout", &[]).await?;
+        {
+            let mut state = self.write_state();
+            state.session_id = None;
+            state.user_data = None;
+            state.initialized = false;
+        }
 
         if response.success {
             Ok(())
@@ -708,24 +701,17 @@ impl EpicAuth {
         }
     }
 
+    /// Enables or confirms two-factor authentication for the authenticated user.
     pub async fn enable_2fa(
-        &mut self,
+        &self,
         code: Option<&str>,
     ) -> Result<Option<TwoFactorData>, EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "2faenable");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-
+        let mut extra = Vec::new();
         if let Some(c) = code {
-            params.insert("code", c);
+            extra.push(("code", c));
         }
 
-        let response = self.request("2faenable", params).await?;
+        let response = self.session_request("2faenable", &extra).await?;
         if response.success {
             Ok(response.two_factor)
         } else {
@@ -737,18 +723,11 @@ impl EpicAuth {
         }
     }
 
-    pub async fn disable_2fa(&mut self, code: &str) -> Result<(), EpicAuthError> {
-        self.checkinit()?;
-
-        let sessionid = self.sessionid.as_deref().unwrap_or_default();
-        let mut params = HashMap::new();
-        params.insert("type", "2fadisable");
-        params.insert("name", &self.name);
-        params.insert("ownerid", &self.ownerid);
-        params.insert("sessionid", sessionid);
-        params.insert("code", code);
-
-        let response = self.request("2fadisable", params).await?;
+    /// Disables two-factor authentication using a valid verification code.
+    pub async fn disable_2fa(&self, code: &str) -> Result<(), EpicAuthError> {
+        let response = self
+            .session_request("2fadisable", &[("code", code)])
+            .await?;
         if response.success {
             Ok(())
         } else {
@@ -760,15 +739,58 @@ impl EpicAuth {
         }
     }
 
+    fn read_state(&self) -> RwLockReadGuard<'_, SessionState> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, SessionState> {
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn active_session_id(&self) -> Result<String, EpicAuthError> {
+        let state = self.read_state();
+        if !state.initialized {
+            return self.fail(EpicAuthError::NotInitialized);
+        }
+        match &state.session_id {
+            Some(sid) if !sid.is_empty() => Ok(sid.clone()),
+            _ => self.fail(EpicAuthError::NotInitialized),
+        }
+    }
+
+    async fn session_request(
+        &self,
+        request_type: &str,
+        extra_params: &[(&str, &str)],
+    ) -> Result<RawApiResponse, EpicAuthError> {
+        let session_id = self.active_session_id()?;
+        let mut params = HashMap::with_capacity(4 + extra_params.len());
+        params.insert("type", request_type);
+        params.insert("name", self.inner.name.as_str());
+        params.insert("ownerid", self.inner.ownerid.as_str());
+        params.insert("sessionid", session_id.as_str());
+        for &(key, value) in extra_params {
+            params.insert(key, value);
+        }
+
+        self.request(request_type, params).await
+    }
+
     fn fail<T>(&self, err: EpicAuthError) -> Result<T, EpicAuthError> {
-        if self.exit_on_error {
+        if self.inner.exit_on_error {
             eprintln!("{err}");
             std::process::exit(1);
         }
         Err(err)
     }
 
-    fn load_user_data(&mut self, data: RawUserInfo) -> Result<(), EpicAuthError> {
+    fn load_user_data(&self, data: RawUserInfo) -> Result<(), EpicAuthError> {
         let first_sub = data
             .subscriptions
             .first()
@@ -789,7 +811,7 @@ impl EpicAuth {
             })
             .collect();
 
-        self.user_data = Some(EpicAuthUserData {
+        self.write_state().user_data = Some(EpicAuthUserData {
             username: data.username,
             ip: data.ip,
             hwid: data.hwid.unwrap_or_else(|| "N/A".to_string()),
@@ -809,8 +831,9 @@ impl EpicAuth {
         params: HashMap<&'a str, &'a str>,
     ) -> Result<RawApiResponse, EpicAuthError> {
         let response = self
+            .inner
             .http_client
-            .post(&self.url)
+            .post(&self.inner.url)
             .form(&params)
             .send()
             .await?;
@@ -849,7 +872,8 @@ impl EpicAuth {
                     }
 
                     let message = format!("{}{}", timestamp_str, raw_body);
-                    let valid = verify_signature(&self.public_key, signature, message.as_bytes())?;
+                    let valid =
+                        verify_signature(&self.inner.public_key, signature, message.as_bytes())?;
                     if !valid {
                         return self.fail(EpicAuthError::SignatureVerificationFailed);
                     }
@@ -860,7 +884,7 @@ impl EpicAuth {
             }
         }
 
-        if self.logging_enabled {
+        if self.inner.logging_enabled {
             log_event(&raw_body);
         }
 
@@ -871,6 +895,12 @@ impl EpicAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_send_sync_clone() {
+        fn assert_traits<T: Send + Sync + Clone>() {}
+        assert_traits::<EpicAuth>();
+    }
 
     #[test]
     fn test_builder_validation() {
@@ -884,10 +914,11 @@ mod tests {
             .build();
         assert!(client.is_ok());
         let client = client.unwrap();
-        assert_eq!(client.name, "TestApp");
-        assert_eq!(client.ownerid, "TestOwner");
-        assert_eq!(client.version, "1.0.0");
-        assert!(!client.initialized);
+        assert_eq!(client.name(), "TestApp");
+        assert_eq!(client.ownerid(), "TestOwner");
+        assert_eq!(client.version(), "1.0.0");
+        assert!(!client.is_initialized());
+        assert!(!client.is_authenticated());
     }
 
     #[test]
@@ -899,17 +930,41 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(client.checkinit().is_err());
+        assert!(matches!(
+            client.check_init(),
+            Err(EpicAuthError::NotInitialized)
+        ));
     }
 
     #[test]
-    fn test_load_user_data() {
-        let mut client = EpicAuth::builder()
+    fn test_debug_does_not_leak_session_id() {
+        let client = EpicAuth::builder()
             .name("TestApp")
             .ownerid("TestOwner")
             .version("1.0.0")
             .build()
             .unwrap();
+
+        {
+            let mut state = client.write_state();
+            state.session_id = Some("super_secret_session_token".to_string());
+            state.initialized = true;
+        }
+
+        let debug_str = format!("{client:?}");
+        assert!(!debug_str.contains("super_secret_session_token"));
+        assert!(debug_str.contains("initialized: true"));
+    }
+
+    #[test]
+    fn test_load_user_data_shared_across_clones() {
+        let client = EpicAuth::builder()
+            .name("TestApp")
+            .ownerid("TestOwner")
+            .version("1.0.0")
+            .build()
+            .unwrap();
+        let clone = client.clone();
 
         let raw_user = RawUserInfo {
             username: "testuser".to_string(),
@@ -927,8 +982,8 @@ mod tests {
         };
 
         client.load_user_data(raw_user).unwrap();
-        assert!(client.user_data.is_some());
-        let u = client.user_data.as_ref().unwrap();
+        assert!(clone.is_authenticated());
+        let u = clone.user_data().unwrap();
         assert_eq!(u.username, "testuser");
         assert_eq!(u.hwid, "HWID-12345");
         assert_eq!(u.subscription, "default");
