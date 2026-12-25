@@ -2,7 +2,7 @@ use epicauth::EpicAuth;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = EpicAuth::builder()
+    let app = EpicAuth::builder()
         .name("YourAppName")
         .ownerid("YourOwnerId")
         .version("1.0.0")

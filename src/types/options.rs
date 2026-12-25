@@ -58,6 +58,16 @@ impl LoginOptions {
             hwid: None,
         }
     }
+
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    pub fn with_hwid(mut self, hwid: impl Into<String>) -> Self {
+        self.hwid = Some(hwid.into());
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +86,16 @@ impl LicenseOptions {
             code: None,
             hwid: None,
         }
+    }
+
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    pub fn with_hwid(mut self, hwid: impl Into<String>) -> Self {
+        self.hwid = Some(hwid.into());
+        self
     }
 }
 
@@ -100,6 +120,11 @@ impl RegisterOptions {
             license: license.into(),
             hwid: None,
         }
+    }
+
+    pub fn with_hwid(mut self, hwid: impl Into<String>) -> Self {
+        self.hwid = Some(hwid.into());
+        self
     }
 }
 
@@ -136,5 +161,15 @@ impl WebhookOptions {
             body: None,
             conttype: None,
         }
+    }
+
+    pub fn with_body(mut self, body: impl Into<String>) -> Self {
+        self.body = Some(body.into());
+        self
+    }
+
+    pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.conttype = Some(content_type.into());
+        self
     }
 }
