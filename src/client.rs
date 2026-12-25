@@ -393,10 +393,7 @@ impl EpicAuth {
     /// Authenticates using a license key on the active session.
     pub async fn license(&self, options: LicenseOptions) -> Result<(), EpicAuthError> {
         let hwid = options.hwid.unwrap_or_else(|| self.get_hwid());
-        let mut extra = vec![
-            ("key", options.license.as_str()),
-            ("hwid", hwid.as_str()),
-        ];
+        let mut extra = vec![("key", options.license.as_str()), ("hwid", hwid.as_str())];
         if let Some(ref code) = options.code {
             extra.push(("code", code.as_str()));
         }
